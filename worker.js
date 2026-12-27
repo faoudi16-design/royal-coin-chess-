@@ -7,6 +7,7 @@ const json = (o, s = 200) => new Response(JSON.stringify(o), { status: s, header
 const fail = (error, s = 400) => json({ error }, s);
 const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
 const rand = n => hex(crypto.getRandomValues(new Uint8Array(n)));
+
 async function pbkdf(pass, salt) {
   const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveBits']);
   return hex(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: new TextEncoder().encode(salt), iterations: 100000 }, k, 256));
@@ -20,14 +21,14 @@ async function paypal(env, path, body, id) {
   const r = await fetch(paypalUrl(env) + path, { method: 'POST', headers, body: JSON.stringify(body || {}) });
   return r.json();
 }
-const profile = u => ({ name: u.name, coins: u.coins, won: u.won, trial: u.trial, rating: u.rating, country: u.country, photo: u.photo, gifts: u.gifts });
+const rankFromWon = won => Math.min(9, Math.floor((won || 0) / 30)); // 30 نقطة فوز = 10 انتصارات (3 لكل فوز)
+const profile = u => ({ name: u.name, coins: u.coins, won: u.won, rankIdx: rankFromWon(u.won), trial: u.trial, rating: u.rating, country: u.country, photo: u.photo, gifts: u.gifts });
 const clean = (b, u) => {
   if (/^[A-Z]{2}$/.test(b.country)) u.country = b.country;
-  if (+b.rating >= 100 && +b.rating <= 3200 && !u.games) u.rating = Math.round(+b.rating); // only before the first match
-  if (typeof b.photo === 'string' && b.photo.length < 40000 && (b.photo === '' || /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(b.photo))) u.photo = b.photo;
+  if (+b.rating >= 100 && +b.rating <= 3200 && !u.games) u.rating = Math.round(+b.rating);
+  if (typeof b.photo === 'string' && b.photo.length < 60000 && (b.photo === '' || /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(b.photo))) u.photo = b.photo;
 };
 
-/* One object holds every account, so coin transfers are atomic. */
 export class Bank extends DurableObject {
   get s() { return this.ctx.storage; }
   user(name) { return this.s.get('u:' + name); }
@@ -38,7 +39,6 @@ export class Bank extends DurableObject {
     if (!r || now - r.at > 900000) r = { n: 0, at: now };
     return { blocked: r.n >= 10, hit: () => this.s.put('f:' + k, { n: r.n + 1, at: r.at }) };
   }
-  /* credit a paid order exactly once */
   async credit(orderId) {
     const o = await this.s.get('o:' + orderId); if (!o || o.done) return o;
     const u = await this.user(o.name); if (!u) return null;
@@ -58,9 +58,9 @@ export class Bank extends DurableObject {
       if (path === 'register') {
         if (u) return fail('taken');
         const salt = rand(16);
-        u = { name, salt, hash: await pbkdf(pass, salt), coins: 0, won: 0, trial: 3, games: 0, rating: 1200, country: 'PS', photo: '', gifts: [] };
+        u = { name, salt, hash: await pbkdf(pass, salt), coins: 0, won: 0, trial: 3, games: 0, rating: 1200, country: 'DZ', photo: '', gifts: [] };
         clean(b, u);
-        if (await this.user(name)) return fail('taken'); // someone registered it while we hashed
+        if (await this.user(name)) return fail('taken');
         await this.put(u);
       } else {
         const lim = await this.limited('login:' + name);
@@ -72,7 +72,7 @@ export class Bank extends DurableObject {
       u = await this.user(name);
       return json({ token: t, me: profile(u) });
     }
-    if (path === 'codes') { // owner only: create recharge cards
+    if (path === 'codes') {
       const lim = await this.limited('admin');
       if (lim.blocked) return fail('slow', 429);
       if (!env.ADMIN_KEY || b.key !== env.ADMIN_KEY) { await lim.hit(); return fail('bad', 401); }
@@ -136,7 +136,6 @@ export class Bank extends DurableObject {
     }
     return fail('bad', 404);
   }
-  /* PayPal tells us about payments that were pending at return time */
   async webhook(headers, event) {
     if (!this.env.PAYPAL_WEBHOOK_ID) return fail('off', 503);
     const v = await paypal(this.env, '/v1/notifications/verify-webhook-signature', {
@@ -151,18 +150,16 @@ export class Bank extends DurableObject {
     }
     return json({});
   }
-  /* ----- called by rooms ----- */
   async player(token) {
     const u = await this.who(token); if (!u) return null;
-    return { name: u.name, country: u.country, photo: u.photo, won: u.won, rating: u.rating, coins: u.coins, trial: u.trial };
+    return { name: u.name, country: u.country, photo: u.photo, won: u.won, rankIdx: rankFromWon(u.won), rating: u.rating, coins: u.coins, trial: u.trial };
   }
-  /* take the stakes when both players have arrived */
   async begin(a, b, premium) {
     const A = await this.user(a), B = await this.user(b);
     if (!premium) return { ok: true, modes: ['free', 'free'] };
     const modes = [A, B].map(u => u.coins >= 3 ? 'paid' : u.trial > 0 ? 'trial' : null);
     if (modes.includes(null)) return { ok: false };
-    const stake = modes.every(m => m === 'paid'); // coins move only between two paying players
+    const stake = modes.every(m => m === 'paid');
     [A, B].forEach((u, i) => { if (modes[i] === 'trial') u.trial--; else if (stake) u.coins -= 3; });
     await this.s.put({ ['u:' + a]: A, ['u:' + b]: B });
     return { ok: true, modes, stake };
@@ -174,14 +171,16 @@ export class Bank extends DurableObject {
     const d = Math.round(32 * (s - 1 / (1 + 10 ** ((B.rating - A.rating) / 400))));
     A.rating = Math.max(100, A.rating + d); B.rating = Math.max(100, B.rating - d); A.games++; B.games++;
     if (stake) {
-      if (winner) { const W = winner === 'w' ? A : B; W.coins += 6; W.won += 3; }
-      else { A.coins += 3; B.coins += 3; }
+      if (winner) {
+        const W = winner === 'w' ? A : B, L = winner === 'w' ? B : A;
+        W.coins += 6; W.won += 3;
+        L.coins = Math.max(0, L.coins - 3);
+      } else { A.coins += 3; B.coins += 3; }
     }
     await this.s.put({ ['u:' + a]: A, ['u:' + b]: B, ['g:' + id]: 1 });
   }
 }
 
-/* One object per match. The server checks every move and runs the clocks. */
 export class Room extends DurableObject {
   get bank() { return this.env.BANK.get(this.env.BANK.idFromName('main')); }
   async fetch() {
@@ -212,7 +211,6 @@ export class Room extends DurableObject {
     const o = c === 'w' ? 'b' : 'w', lone = r.g.b.filter(p => p && p[0] === o).length === 1;
     await this.end(r, lone ? null : o, lone ? 'draw' : 'timeout'); return true;
   }
-  /* one event at a time, even while we wait for the bank */
   queue(f) { const p = (this.q || Promise.resolve()).then(f); this.q = p.catch(e => console.log(e.message)); return p; }
   alarm() { return this.queue(async () => { const r = await this.ctx.storage.get('r'); if (r && await this.timeUp(r)) await this.push(r); }); }
   webSocketMessage(ws, data) { return this.queue(() => this.handle(ws, data)); }
@@ -224,7 +222,7 @@ export class Room extends DurableObject {
     if (m.t === 'join') {
       const p = await this.bank.player(String(m.token || ''));
       if (!p) return err('auth');
-      const pub = { name: p.name, country: p.country, photo: p.photo, won: p.won, rating: p.rating };
+      const pub = { name: p.name, country: p.country, photo: p.photo, won: p.won, rankIdx: p.rankIdx, rating: p.rating };
       const eligible = plan => plan !== 'premium' || p.coins >= 3 || p.trial > 0;
       let color = r && ['w', 'b'].find(c => r.players[c]?.name === p.name);
       if (!r) {
